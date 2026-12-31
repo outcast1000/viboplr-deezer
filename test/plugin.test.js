@@ -73,7 +73,7 @@ test("the same spelling beats the same letters, then most fans wins", () => {
 
 test("placeholder artists are never looked up", async () => {
   const h = start({ route: () => assert.fail("asked Deezer") });
-  for (const name of ["Various Artists", "unknown artist", "", undefined]) {
+  for (const name of ["Various Artists", "unknown artist", "V.A.", "V/A", "[Unknown]", "<unknown>", "", undefined]) {
     assert.deepEqual(await top(h, name), { status: "not_found" });
   }
 });
@@ -107,6 +107,28 @@ test("errors sent with status 200 are errors, not empty lists", async () => {
   assert.equal((await top(down, "Radiohead")).status, "error");
   const html = start({ route: () => ({ status: 200, body: null }) });
   assert.equal((await top(html, "Radiohead")).status, "error");
+});
+
+test("editions of one song are one row, at the best score", async () => {
+  const h = start({ route: catalog([RADIOHEAD], { 399: [song("Heroes", "X", 500000), song("Heroes (2017 Remaster)", "X", 850000), song("Heroes (Live)", "X", 300000)] }) });
+  assert.deepEqual((await top(h, "Radiohead")).value.items.map((i) => [i.name, i.value]), [["Heroes", 85], ["Heroes (Live)", 30]]);
+});
+
+test("a song is recognised across editions, and only those", () => {
+  const { songKey } = start({ route: () => null }).hooks;
+  const same = (a, b) => songKey(a, "x") === songKey(b, "x");
+  assert.ok(same("Semi-Charmed Life", "Semi-Charmed Life - 2011 Remaster"));
+  assert.ok(same("Re-Make / Re-Model", "Re-Make / Re-Model - Remastered 1999"));
+  assert.ok(same("Song", "Song (Remastered 2009) [Explicit] - Bonus Track"));
+  assert.ok(!same("Semi-Charmed Life", "Semi-Automatic - 2011 Remaster"));
+  assert.ok(!same("Transmission", "Transmission - Live / 2007 Remaster"));
+  assert.ok(!same("दिल", "दाल"));
+});
+
+test("marks that tell names apart are kept", () => {
+  const { pickArtist } = start({ route: () => null }).hooks;
+  assert.equal(pickArtist("バンド", [{ id: 1, name: "ハンド" }]), null);
+  assert.equal(pickArtist("バンド", [{ id: 2, name: "バンド" }]).id, 2);
 });
 
 // --- Remembered artists ---
@@ -197,6 +219,24 @@ test("an unknown credit falls back to its first artist, then the session's", asy
   assert.equal((await start({ route }).handlers.next(credit("Goat, MC Yallah")))[0].title, "Run");
   assert.equal((await start({ route }).handlers.next(credit("Nobody", { title: "Creep", artistName: "Radiohead" })))[0].title, "Maps");
   assert.equal(await start({ route }).handlers.next(credit("Nobody")), null);
+});
+
+test("a band Deezer knows is never cut down to its first word", async () => {
+  const h = start({ route: catalog([{ id: 1, name: "Earth, Wind & Fire" }, { id: 2, name: "Earth" }], { 1: [], 2: [song("Drone", "Sunn O)))")] }) });
+  assert.equal(await h.handlers.next(request({ current: { title: "September", artistName: "Earth, Wind & Fire" } })), null);
+});
+
+test("placeholder credits are not looked up, not even their first part", async () => {
+  const h = start({ route: () => assert.fail("asked Deezer") });
+  assert.equal(await h.handlers.next(request({ current: { title: "X", artistName: "V/A" } })), null);
+});
+
+test("all lookups of one suggestion fit the host's 15 seconds", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const h = start({ route: () => { t.mock.timers.tick(5500); return { data: [] }; } });
+  const out = await h.handlers.next(request({ current: { title: "X", artistName: "A, B" }, sessionSeed: { title: "Y", artistName: "C, D" } }));
+  assert.equal(out, null);
+  assert.deepEqual(h.requests.map((r) => r.init.timeoutMs), [6000, 6000, 2000]);
 });
 
 test("credits are split only where a credit is", () => {

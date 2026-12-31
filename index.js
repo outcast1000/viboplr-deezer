@@ -17,8 +17,9 @@
 // Constants
 // ---------------------------------------------------------------------------
 var API = "https://api.deezer.com";
-// Two calls (search + radio) have to fit the host's 15s auto-continue budget.
 var TIMEOUT_MS = 6000;
+// The host drops an auto-continue answer after 15s; all its calls share this.
+var AUTO_CONTINUE_BUDGET_MS = 13000;
 // Deezer allows 50 requests per 5 seconds.
 var RATE_LIMIT = 45;
 var RATE_WINDOW_MS = 5000;
@@ -39,8 +40,12 @@ var SEED_RETURN_CHANCE = 0.25;
 var MAX_SUGGESTIONS = 20;
 
 // Names that mean "no particular artist". Deezer has an artist called "Various
-// Artists", whose songs have nothing to do with the user's compilations.
-var NOT_AN_ARTIST = { "various artists": 1, "various": 1, "unknown artist": 1, "unknown": 1 };
+// Artists", whose songs have nothing to do with the user's compilations. The
+// app's own list (utils/variousArtists.ts).
+var NOT_AN_ARTIST = [
+  "various artists", "various", "va", "v.a.", "v/a",
+  "unknown artist", "unknown", "[unknown]", "<unknown>",
+];
 
 var api = null;
 var random = Math.random;
@@ -57,18 +62,41 @@ function foldName(s) {
     .trim();
 }
 
-// Letters and numbers only: "Guns N Roses" = "Guns N' Roses". A name with none
-// ("!!!") keeps its folded form, or every such name would be the same.
-function looseName(s) {
-  var folded = foldName(s);
-  return folded.replace(/&/g, " and ").replace(/[^\p{L}\p{N}]+/gu, "") || folded;
+function isRealArtist(name) {
+  var folded = foldName(name);
+  return !!folded && !NOT_AN_ARTIST.includes(folded);
 }
 
-// "There, There (2011 Remaster)" and "There There" are one song when deciding
-// what was just heard.
+// Letters and numbers only: "Guns N Roses" = "Guns N' Roses". A name with none
+// ("!!!") keeps its folded form, or every such name would be the same. Marks
+// stay: foldName already dropped Latin and Greek accents, and in Hindi, Thai or
+// Japanese the ones left tell words apart.
+function looseName(s) {
+  var folded = foldName(s);
+  return folded.replace(/&/g, " and ").replace(/[^\p{L}\p{M}\p{N}]+/gu, "") || folded;
+}
+
+// A tag naming only another edition of the same recording: "2011 Remaster",
+// "Explicit", "Album Version". Any other word ("Live", "Remix") makes it a
+// different one. The same rule as the app's `isEditionOnly` (utils/normalize.ts).
+var EDITION_FILLER = ["album", "track", "version", "digital", "digitally", "edition", "original"];
+
+function isEditionOnly(tag) {
+  var words = tag.toLowerCase().replace(/re-master/g, "remaster").split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  function names(w) { return /^remaster/.test(w) || w === "explicit" || w === "bonus"; }
+  return (words.some(names) || (words.includes("album") && words.includes("version"))) &&
+    words.every(function (w) { return names(w) || /^\d+$/.test(w) || EDITION_FILLER.includes(w); });
+}
+
+// "There, There (2011 Remaster)" and "There There" are one song.
 function songKey(title, artist) {
-  var bare = String(title || "").replace(/\s*[([\-–][^()[\]]*\bremaster(ed)?\b[^()[\]]*[)\]]?\s*$/i, "");
-  return looseName(bare || title) + "|" + looseName(artist);
+  var bare = String(title || "").replace(/\(([^)]*)\)|\[([^\]]*)\]/g, function (whole, round, square) {
+    return isEditionOnly(round || square || "") ? "" : whole;
+  });
+  // Only a dash with spaces around it starts a tag: "Semi-Charmed Life" has none.
+  var parts = bare.split(/\s+[-–—]\s+/);
+  while (parts.length > 1 && isEditionOnly(parts[parts.length - 1])) parts.pop();
+  return looseName(parts.join(" ") || title) + "|" + looseName(artist);
 }
 
 // "Goat, MC Yallah" → "Goat". Only for auto-continue, and only after the whole
@@ -93,9 +121,12 @@ function waitForSlot() {
   return new Promise(function (resolve) { setTimeout(resolve, at - now); });
 }
 
-async function deezerGet(path) {
+/** `deadline` (a time) is when the caller stops being interested, if it does. */
+async function deezerGet(path, deadline) {
   await waitForSlot();
-  var resp = await api.network.fetch(API + path, { timeoutMs: TIMEOUT_MS });
+  var timeout = deadline ? Math.min(TIMEOUT_MS, deadline - Date.now()) : TIMEOUT_MS;
+  if (timeout <= 0) throw new Error("Deezer took too long");
+  var resp = await api.network.fetch(API + path, { timeoutMs: timeout });
   if (resp.status !== 200) throw new Error("Deezer answered HTTP " + resp.status);
   var body = await resp.json();
   if (body && body.error) {
@@ -157,36 +188,36 @@ function pickArtist(name, candidates) {
 }
 
 /** → { artist: {id, name, link} | null, cached } */
-async function findArtist(name, opts) {
+async function findArtist(name, deadline, fresh) {
   var key = foldName(name);
-  if (!key || NOT_AN_ARTIST[key]) return { artist: null, cached: false };
-  if (!(opts && opts.fresh)) {
+  if (!isRealArtist(name)) return { artist: null, cached: false };
+  if (!fresh) {
     var hit = (await loadArtists()).get(key);
     if (hit && Date.now() - hit.at < (hit.artist ? ARTIST_TTL_MS : ARTIST_MISS_TTL_MS)) {
       return { artist: hit.artist, cached: true };
     }
   }
-  var body = await deezerGet("/search/artist?q=" + encodeURIComponent(name) + "&limit=" + SEARCH_LIMIT);
+  var body = await deezerGet("/search/artist?q=" + encodeURIComponent(name) + "&limit=" + SEARCH_LIMIT, deadline);
   var artist = pickArtist(name, body.data);
   await rememberArtist(key, artist);
   return { artist: artist, cached: false };
 }
 
-// An artist's songs from `path(id)`. A remembered id that now has nothing may
+// An artist's songs from `path(id)`, null when Deezer has no such artist. A remembered id that now has nothing may
 // have been merged into another on Deezer: look the name up once more.
-async function artistSongs(name, path) {
-  var found = await findArtist(name);
+async function artistSongs(name, path, deadline) {
+  var found = await findArtist(name, deadline);
   if (!found.artist) return null;
-  var songs = (await deezerGet(path(found.artist.id))).data;
+  var songs = (await deezerGet(path(found.artist.id), deadline)).data;
   if (songs.length === 0 && found.cached) {
-    var again = await findArtist(name, { fresh: true });
+    var again = await findArtist(name, deadline, true);
     if (!again.artist) return null;
     if (again.artist.id !== found.artist.id) {
       found = again;
-      songs = (await deezerGet(path(found.artist.id))).data;
+      songs = (await deezerGet(path(found.artist.id), deadline)).data;
     }
   }
-  return songs.length > 0 ? { artist: found.artist, songs: songs } : null;
+  return { artist: found.artist, songs: songs };
 }
 
 // ---------------------------------------------------------------------------
@@ -197,17 +228,24 @@ function score(rank) {
   return Math.max(1, Math.min(100, n));
 }
 
-// In Deezer's own order, which isn't strictly by rank.
+// In Deezer's own order, which isn't strictly by rank. Editions of one song are
+// one row, at the best score of them: the app matches rows to the user's tracks
+// ignoring editions, so a remaster's low score would replace the original's.
 function topItems(songs, artistName) {
-  var seen = new Set();
+  var seen = new Map();
   var items = [];
   songs.forEach(function (t) {
     if (!t || !t.title) return;
     var artist = (t.artist && t.artist.name) || artistName;
-    var key = looseName(t.title) + "|" + looseName(artist);
-    if (seen.has(key)) return;
-    seen.add(key);
-    items.push({ name: t.title, subtitle: artist, value: score(t.rank), maxValue: 100, libraryKind: "track" });
+    var key = songKey(t.title, artist);
+    var kept = seen.get(key);
+    if (kept) {
+      kept.value = Math.max(kept.value, score(t.rank));
+      return;
+    }
+    var item = { name: t.title, subtitle: artist, value: score(t.rank), maxValue: 100, libraryKind: "track" };
+    seen.set(key, item);
+    items.push(item);
   });
   return items;
 }
@@ -243,8 +281,8 @@ async function hasPlaybackSource() {
   }
 }
 
-function artistRadio(name) {
-  return artistSongs(name, function (id) { return "/artist/" + id + "/radio"; });
+function artistRadio(name, deadline) {
+  return artistSongs(name, function (id) { return "/artist/" + id + "/radio"; }, deadline);
 }
 
 function toTrack(t) {
@@ -278,22 +316,20 @@ function pickSuggestions(songs, request) {
 }
 
 async function autoContinue(request) {
+  var deadline = Date.now() + AUTO_CONTINUE_BUDGET_MS;
   try {
     if (!request || !request.current || request.formatFilter === "video") return null;
     var current = request.current.artistName;
     var seed = request.sessionSeed && request.sessionSeed.artistName;
     var credits = seed && random() < SEED_RETURN_CHANCE ? [seed, current] : [current, seed];
-    if (!credits.some(Boolean) || !(await hasPlaybackSource())) return null;
+    credits = credits.filter(isRealArtist);
+    if (credits.length === 0 || !(await hasPlaybackSource())) return null;
 
-    // The credit as written, then its first artist, then the other seed.
-    var names = [];
-    credits.filter(Boolean).forEach(function (credit) {
-      [credit, leadArtist(credit)].forEach(function (n) {
-        if (n && names.indexOf(n) === -1) names.push(n);
-      });
-    });
-    for (var i = 0; i < names.length; i++) {
-      var found = await artistRadio(names[i]);
+    for (var i = 0; i < credits.length; i++) {
+      var found = await artistRadio(credits[i], deadline);
+      var lead = leadArtist(credits[i]);
+      // Only a credit Deezer doesn't know: "Earth, Wind & Fire" isn't "Earth".
+      if (!found && lead) found = await artistRadio(lead, deadline);
       var tracks = found ? pickSuggestions(found.songs, request) : [];
       if (tracks.length > 0) return tracks;
     }

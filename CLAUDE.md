@@ -14,7 +14,8 @@ Vibo plugin `deezer`. Plugin = `index.js` (a function body returning
 - **Deezer sends errors with status 200**: go through `deezerGet`, which checks `body.error` and
   keeps under the rate limit.
 - **Auto-continue is a fallback** (`contributes.autoContinue.fallback`): it follows the artist, not
-  the song. It returns null rather than throwing, and must fit the host's 15s budget.
+  the song. It returns null rather than throwing, and all its
+  calls share `AUTO_CONTINUE_BUDGET_MS` (the host gives up at 15s).
 - No images and no similar tracks: the app's Artwork plugin has Deezer's images, and Deezer has no
   song-level similar endpoint.
 
